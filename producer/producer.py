@@ -1,4 +1,3 @@
-
 """
 Replays the sliced UCI dataset into Kafka.
 
@@ -18,9 +17,15 @@ Changes from the original producer:
    Why: 10,000 rows at real speed would take a week; the demo must look live.
 5. Reads every setting from environment variables with defaults.
    Why: the same image runs locally and inside compose without code changes.
+
+Fix in this version:
+6. The CSV has separate Date and Time columns and no "timestamp" column, so the
+   timestamp is now built from them in ISO format.
+   Why: rec["timestamp"] raised KeyError and the producer died on the first row.
 """
 
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -46,7 +51,7 @@ COLUMNS = {
 }
 
 
-def wait_for_kafka(bootstrap, timeout=60):
+def wait_for_kafka(bootstrap, timeout=120):
     admin = AdminClient({"bootstrap.servers": bootstrap})
     for _ in range(timeout):
         try:
@@ -64,6 +69,32 @@ def delivery_report(err, msg):
         print("delivery failed:", err, flush=True)
 
 
+def build_timestamp(rec):
+    """The UCI file stores the moment as two columns: Date (dd/mm/yyyy) and Time."""
+    date_s = str(rec.get("Date", "")).strip()
+    time_s = str(rec.get("Time", "")).strip()
+    for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M"):
+        try:
+            parsed = datetime.strptime(f"{date_s} {time_s}", fmt)
+            return parsed.replace(tzinfo=timezone.utc).isoformat()
+        except ValueError:
+            continue
+    for key in ("timestamp", "datetime"):
+        value = str(rec.get(key, "")).strip()
+        if value and value.lower() != "nan":
+            return value
+    return datetime.now(timezone.utc).isoformat()
+
+
+def clean(value):
+    """Keep the JSON valid: pandas turns missing cells into NaN, which is not JSON."""
+    if value is None:
+        return None
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    return value
+
+
 def main():
     df = pd.read_csv(CSV_PATH).head(ROWS)
     print("loaded", len(df), "rows from", CSV_PATH, flush=True)
@@ -74,9 +105,9 @@ def main():
     records = json.loads(df.to_json(orient="records", date_format="iso"))
 
     for i, rec in enumerate(records, start=1):
-        event = {"timestamp": rec["timestamp"]}
+        event = {"timestamp": build_timestamp(rec)}
         for src, dst in COLUMNS.items():
-            event[dst] = rec[src]
+            event[dst] = clean(rec.get(src))
         event["sent_at"] = datetime.now(timezone.utc).isoformat()
 
         producer.produce(
